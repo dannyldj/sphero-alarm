@@ -349,4 +349,65 @@ describe('AlarmEngine', () => {
     await solveColors(h);
     expect(h.engine.snapshot().done.c).toBe(true);
   });
+
+  it('works with only robot A connected', async () => {
+    const h = setup();
+    h.b.connected = false;
+    h.c.connected = false;
+    await ring(h);
+    const s = h.engine.snapshot();
+    expect(s.active).toEqual({ a: true, b: false, c: false });
+    expect(s.color.phase).toBe('idle');
+    expect(h.a.streaming()).toBe(true);
+
+    await shake(h, 2.5, 3100);
+    expect(h.engine.getState()).toBe('DISMISSED');
+    expect(h.audio.stop).toHaveBeenCalled();
+    expect(h.b.calls).toHaveLength(0);
+    expect(h.c.calls).toHaveLength(0);
+  });
+
+  it('works with only robot C connected', async () => {
+    const h = setup();
+    h.a.connected = false;
+    h.b.connected = false;
+    await ring(h);
+    expect(h.engine.snapshot().active).toEqual({ a: false, b: false, c: true });
+    await solveColors(h);
+    expect(h.engine.getState()).toBe('DISMISSED');
+    expect(h.a.calls).toHaveLength(0);
+    expect(h.b.calls).toHaveLength(0);
+  });
+
+  it('works with A and B connected (C missing)', async () => {
+    const h = setup();
+    h.c.connected = false;
+    await ring(h);
+    expect(h.engine.snapshot().active).toEqual({ a: true, b: true, c: false });
+    await shake(h, 2.5, 3100);
+    expect(h.engine.getState()).toBe('RINGING');
+    await lightUp(h);
+    expect(h.engine.getState()).toBe('DISMISSED');
+    expect(h.c.calls).toHaveLength(0);
+  });
+
+  it('refuses to arm when no robots are connected', () => {
+    const h = setup();
+    h.a.connected = false;
+    h.b.connected = false;
+    h.c.connected = false;
+    expect(h.engine.arm(h.clock.t + 5000)).toBe(false);
+    expect(h.engine.getState()).toBe('IDLE');
+  });
+
+  it('ignores disconnects and resume calls for inactive robots', async () => {
+    const h = setup();
+    h.b.connected = false;
+    await ring(h);
+    h.b.drop();
+    expect(h.engine.snapshot().disconnected.b).toBe(false);
+    h.b.connected = true;
+    await h.engine.resume('b');
+    expect(h.b.calls).toHaveLength(0);
+  });
 });

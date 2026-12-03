@@ -71,6 +71,7 @@ export interface EngineSnapshot {
   accelMag: number;
   lightValue: number | null;
   color: ColorSnapshot;
+  active: Record<RobotKey, boolean>;
   done: Record<RobotKey, boolean>;
   disconnected: Record<RobotKey, boolean>;
 }
@@ -111,6 +112,7 @@ export class AlarmEngine {
   private lightValue: number | null = null;
   private lightHoldStart: number | null = null;
   private lightHeldMs = 0;
+  private active = flags(false);
   private done = flags(false);
   private disc = flags(false);
 
@@ -170,6 +172,7 @@ export class AlarmEngine {
         input: [...this.colorInputs],
         attempt: this.colorAttempt,
       },
+      active: { ...this.active },
       done: { ...this.done },
       disconnected: { ...this.disc },
     };
@@ -181,18 +184,30 @@ export class AlarmEngine {
 
   // ---- public commands ----
 
-  /** Arm for an absolute epoch-ms trigger time. */
-  arm(triggerAt: number): void {
-    if (this.state !== 'IDLE') return;
+  /** Arm for an absolute epoch-ms trigger time. Returns false if not idle or no robot is connected. */
+  arm(triggerAt: number): boolean {
+    if (this.state !== 'IDLE') return false;
+    const active: Record<RobotKey, boolean> = {
+      a: this.robot('a').connected,
+      b: this.robot('b').connected,
+      c: this.robot('c').connected,
+    };
+    if (!ROBOT_KEYS.some((k) => active[k])) {
+      this.log('연결된 로봇이 없어 알람을 설정할 수 없습니다');
+      return false;
+    }
     this.cleanup();
     this.triggerAt = triggerAt;
+    this.active = active;
     this.resetProgress();
     this.setState('ARMED');
     this.log(`알람 설정: ${new Date(triggerAt).toLocaleTimeString('ko-KR')}`);
+    this.log(`진행할 미션: ${this.activeKeys().map((k) => k.toUpperCase()).join(', ')}`);
     this.watchDisconnects();
     this.lastKeepalive = this.d.clock.now();
-    for (const k of ROBOT_KEYS) void this.safe(k, () => this.robot(k).wake());
+    for (const k of this.activeKeys()) void this.safe(k, () => this.robot(k).wake());
     this.timers.push(this.d.clock.setInterval(() => this.armedTick(), TICK_MS));
+    return true;
   }
 
   /** Emergency stop: everything off, back to IDLE. */
@@ -202,9 +217,11 @@ export class AlarmEngine {
     this.d.audio.stop();
     this.triggerAt = null;
     this.resetProgress();
+    this.active = flags(false);
     this.disc = flags(false);
     this.setState('IDLE');
     for (const k of ROBOT_KEYS) {
+      if (!this.robot(k).connected) continue;
       void this.safe(k, async () => {
         await this.robot(k).stop();
         await this.robot(k).setMainLed(0, 0, 0);
@@ -220,7 +237,7 @@ export class AlarmEngine {
 
   /** Panel color button pressed (palette index). */
   colorInput(index: number): void {
-    if (this.state !== 'RINGING' || this.done.c || this.colorPhase !== 'input') return;
+    if (this.state !== 'RINGING' || !this.active.c || this.done.c || this.colorPhase !== 'input') return;
     const pos = this.colorInputs.length;
     this.colorInputs.push(index);
     if (this.colorSeq[pos] !== index) {
@@ -236,7 +253,7 @@ export class AlarmEngine {
 
   /** Panel "다시 하기": show a new color sequence on robot C. */
   colorRetry(): void {
-    if (this.state !== 'RINGING' || this.done.c) return;
+    if (this.state !== 'RINGING' || !this.active.c || this.done.c) return;
     if (this.colorPhase !== 'input' && this.colorPhase !== 'failed') return;
     this.log('색 맞추기 다시 하기');
     this.startColorShow(true);
@@ -244,7 +261,7 @@ export class AlarmEngine {
 
   /** Call after the user reconnected a robot (from a user gesture). Resumes current state. */
   async resume(key: RobotKey): Promise<void> {
-    if (!this.robot(key).connected) return;
+    if (!this.active[key] || !this.robot(key).connected) return;
     this.disc[key] = false;
     this.log(`로봇 ${key.toUpperCase()} 재연결, 상태 복구`);
     if (this.state === 'RINGING') {
@@ -259,6 +276,10 @@ export class AlarmEngine {
 
   private robot(k: RobotKey): SpheroRobot {
     return this.d.robots[k];
+  }
+
+  private activeKeys(): RobotKey[] {
+    return ROBOT_KEYS.filter((k) => this.active[k]);
   }
 
   private log(msg: string): void {
@@ -304,7 +325,7 @@ export class AlarmEngine {
   }
 
   private markDisconnected(k: RobotKey): void {
-    if (this.disc[k] || this.state === 'IDLE') return;
+    if (!this.active[k] || this.disc[k] || this.state === 'IDLE') return;
     this.disc[k] = true;
     if (k === 'a') this.lastSampleAt = null;
     if (k === 'b') {
@@ -316,7 +337,7 @@ export class AlarmEngine {
   }
 
   private watchDisconnects(): void {
-    for (const k of ROBOT_KEYS) {
+    for (const k of this.activeKeys()) {
       this.unsubs.push(this.robot(k).onDisconnect(() => this.markDisconnected(k)));
     }
   }
@@ -346,7 +367,7 @@ export class AlarmEngine {
     const now = this.d.clock.now();
     if (now - this.lastKeepalive >= KEEPALIVE_MS) {
       this.lastKeepalive = now;
-      for (const k of ROBOT_KEYS) {
+      for (const k of this.activeKeys()) {
         if (this.robot(k).connected) void this.safe(k, () => this.robot(k).ping());
       }
     }
@@ -375,7 +396,7 @@ export class AlarmEngine {
     }
   }
 
-  // ---- RINGING: all three missions run in parallel ----
+  // ---- RINGING: active missions run in parallel ----
 
   private startRinging(): void {
     this.clearTimers();
@@ -390,9 +411,9 @@ export class AlarmEngine {
     this.timers.push(this.d.clock.setInterval(() => this.ringTick(), FLASH_MS));
     this.timers.push(this.d.clock.setInterval(() => this.lightPoll(), LIGHT_POLL_MS));
     this.timers.push(this.d.clock.setInterval(() => this.colorTick(), COLOR_TICK_MS));
-    void this.setupRingRobot('a');
-    void this.setupRingRobot('b');
-    this.startColorShow(true);
+    if (this.active.a) void this.setupRingRobot('a');
+    if (this.active.b) void this.setupRingRobot('b');
+    if (this.active.c) this.startColorShow(true);
   }
 
   private async setupRingRobot(k: 'a' | 'b'): Promise<void> {
@@ -423,7 +444,7 @@ export class AlarmEngine {
     const on = this.flashOn;
     const now = this.d.clock.now();
     for (const k of ['a', 'b'] as const) {
-      if (this.done[k]) continue;
+      if (!this.active[k] || this.done[k]) continue;
       const r = this.robot(k);
       if (!r.connected) {
         this.markDisconnected(k);
@@ -452,7 +473,7 @@ export class AlarmEngine {
       this.colorStep = -1;
       this.log('색 맞추기 미션 완료!');
     }
-    if (ROBOT_KEYS.every((key) => this.done[key])) {
+    if (this.activeKeys().every((key) => this.done[key])) {
       this.dismiss();
       return;
     }
@@ -488,7 +509,7 @@ export class AlarmEngine {
   // ---- light (B) ----
 
   private lightPoll(): void {
-    if (this.state !== 'RINGING' || this.done.b || this.lightBusy) return;
+    if (this.state !== 'RINGING' || !this.active.b || this.done.b || this.lightBusy) return;
     const b = this.robot('b');
     if (!b.connected) {
       this.markDisconnected('b');
@@ -579,7 +600,7 @@ export class AlarmEngine {
   }
 
   private colorTick(): void {
-    if (this.state !== 'RINGING' || this.done.c || this.colorPhase !== 'showing') return;
+    if (this.state !== 'RINGING' || !this.active.c || this.done.c || this.colorPhase !== 'showing') return;
     const c = this.robot('c');
     if (!c.connected) {
       // paused until resume('c') replays the sequence
@@ -631,7 +652,7 @@ export class AlarmEngine {
   }
 
   private async showDone(): Promise<void> {
-    for (const k of ROBOT_KEYS) {
+    for (const k of this.activeKeys()) {
       const r = this.robot(k);
       void this.safe(k, async () => {
         await r.stop();

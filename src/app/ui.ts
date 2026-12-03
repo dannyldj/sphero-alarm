@@ -264,8 +264,8 @@ export function mountApp(root: HTMLElement): void {
     for (const k of ROBOT_KEYS) renderRobot(k);
     const n = ROBOT_KEYS.filter((k) => slots[k]?.robot.connected).length;
     const pill = $('robot-pill');
-    pill.dataset.tone = n === 3 ? 'ok' : 'warn';
-    pill.lastElementChild!.textContent = n === 3 ? '로봇 3대 연결됨' : `로봇 ${n}/3 연결됨`;
+    pill.dataset.tone = n > 0 ? 'ok' : 'warn';
+    pill.lastElementChild!.textContent = n === 0 ? '로봇 연결 필요' : `로봇 ${n}대 연결됨`;
   }
 
   // ---------- engine → UI ----------
@@ -320,8 +320,12 @@ export function mountApp(root: HTMLElement): void {
 
   function render(s: EngineSnapshot) {
     const cfg = settings.config;
-    const nDone = ROBOT_KEYS.filter((k) => s.done[k]).length;
-    $('ring-count').textContent = `${nDone} / 3`;
+    const act = ROBOT_KEYS.filter((k) => s.active[k]);
+    const nActive = act.length;
+    const nDone = act.filter((k) => s.done[k]).length;
+    $('ring-need').textContent =
+      nActive === 1 ? '미션을 끝내야 꺼져요' : `${nActive === 2 ? '두' : '세'} 미션을 모두 끝내야 꺼져요`;
+    $('ring-count').textContent = `${nDone} / ${nActive}`;
     if (s.triggerAt) {
       const c = clock12(s.triggerAt);
       $('ring-time').textContent = c.hm;
@@ -329,13 +333,17 @@ export function mountApp(root: HTMLElement): void {
     }
     if (s.triggerAt && dismissedAt) $('done-took').textContent = elapsed(dismissedAt - s.triggerAt);
 
-    // mission cards
+    // mission cards & armed chips
     for (const k of ROBOT_KEYS) {
       const card = $(`mcard-${k}`);
+      const active = s.active[k];
+      card.hidden = !active;
+      $(`chip-${k}`).hidden = !active;
       const done = s.done[k];
       card.classList.toggle('done', done);
       $(`mtile-${k}`).innerHTML = icon(done ? 'check' : MISSION[k].icon, 24, done ? 2.2 : 1.8);
     }
+    $('color-panel').hidden = !s.active.c;
     const stat = (k: RobotKey, text: string) => {
       const el = $(`mstat-${k}`);
       const lost = s.disconnected[k] && !s.done[k];
@@ -789,9 +797,8 @@ export function mountApp(root: HTMLElement): void {
       msg.textContent = '오디오를 활성화하지 못했습니다.';
     }
     syncAudioUi();
-    const missing = ROBOT_KEYS.filter((k) => !robots[k].connected);
-    if (missing.length) {
-      msg.textContent = `${missing.map((k) => MISSION[k].name).join(', ')}를 먼저 연결하세요. (설정 › 로봇)`;
+    if (!ROBOT_KEYS.some((k) => robots[k].connected)) {
+      msg.textContent = '로봇을 한 대 이상 연결하세요. (설정 › 로봇)';
       return;
     }
     const now = Date.now();
@@ -911,7 +918,7 @@ function template(): string {
 
   <aside class="side">
     <div class="group">
-      <h2 class="group-title">끄려면 세 미션을 모두 완료</h2>
+      <h2 class="group-title">연결된 로봇의 미션을 모두 완료하면 꺼져요</h2>
       <div class="list">${missionRow('a')}${divider}${missionRow('b')}${divider}${missionRow('c')}</div>
     </div>
     <div class="list">
@@ -948,11 +955,11 @@ function template(): string {
   <section class="ring-left" aria-label="미션 진행">
     <div class="ring-head">
       <span id="ring-time" class="ring-time num">07:00</span>
-      <p class="sub-lg light">세 미션을 모두 끝내야 꺼져요 · <b id="ring-count">0 / 3</b></p>
+      <p class="sub-lg light"><span id="ring-need">세 미션을 모두 끝내야 꺼져요</span> · <b id="ring-count">0 / 3</b></p>
     </div>
     <div class="mcards">${missionCard('a', true)}${missionCard('b', true)}${missionCard('c', false)}</div>
   </section>
-  <section class="color-panel" aria-labelledby="color-title">
+  <section id="color-panel" class="color-panel" aria-labelledby="color-title">
     <div class="col gap-12">
       <h2 id="color-title" class="panel-title">색 맞추기</h2>
       <p id="color-status" class="panel-sub" role="status"></p>
