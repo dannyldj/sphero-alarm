@@ -3,14 +3,16 @@ export interface MissionColor {
   label: string;
   /** RGB sent to the robot's matrix / main LED. */
   rgb: readonly [number, number, number];
-  /** CSS color for the panel button. */
+  /** Panel pad background. */
   css: string;
+  /** Panel pad text color (contrast with `css`). */
+  fg: string;
 }
 
-/** The 4 colors robot C can show; the panel shows one button per entry (index = answer). */
+/** The 4 colors robot C can show; the panel shows one pad per entry (index = answer, key = index+1). */
 export const COLOR_PALETTE: readonly MissionColor[] = [
-  { id: 'red', label: '빨강', rgb: [255, 0, 0], css: '#ef4444' },
-  { id: 'green', label: '초록', rgb: [0, 255, 0], css: '#22c55e' },
-  { id: 'blue', label: '파랑', rgb: [0, 0, 255], css: '#3b82f6' },
-  { id: 'yellow', label: '노랑', rgb: [255, 200, 0], css: '#facc15' },
+  { id: 'red', label: '빨강', rgb: [255, 0, 0], css: '#E5484D', fg: '#FFFFFF' },
+  { id: 'green', label: '초록', rgb: [0, 255, 0], css: '#30A46C', fg: '#FFFFFF' },
+  { id: 'blue', label: '파랑', rgb: [0, 0, 255], css: '#3E63DD', fg: '#FFFFFF' },
+  { id: 'yellow', label: '노랑', rgb: [255, 200, 0], css: '#FFC53D', fg: '#1A1300' },
 ];

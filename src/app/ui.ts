@@ -7,12 +7,15 @@ import {
   AlarmEngine,
   ROBOT_KEYS,
   realClock,
+  type AlarmState,
   type EngineSnapshot,
   type RobotKey,
   type RobotSet,
 } from '../alarm/engine';
 import { COLOR_PALETTE } from '../alarm/colors';
 import { WebAudioAlarm } from './audio';
+import { clock12, clock12FromHHMM, dayLabel, elapsed, remaining } from './format';
+import { icon, PLAY_GLYPH, STOP_GLYPH, type IconName } from './icons';
 import {
   loadSettings,
   nextTimeOccurrence,
@@ -21,20 +24,19 @@ import {
   type Settings,
 } from './settings';
 
-const STATE_LABEL: Record<string, string> = {
-  IDLE: '대기 중',
-  ARMED: '알람 대기(설정됨)',
-  RINGING: '알람 울림 — 미션 3개를 모두 완료하세요!',
-  DISMISSED: '알람 해제 완료 🎉',
-};
-
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+
+type Tone = 'ok' | 'warn' | 'bad';
 
 interface Slot {
   key: RobotKey;
   robot: SpheroRobot;
   connecting: boolean;
   powering: boolean;
+  /** shown when not connected: '연결 안 됨' / '연결 끊김' / '연결 실패' */
+  offText: string;
+  volt: string | null;
+  live: string | null;
   unsubDisc: () => void;
   stopMonitor: (() => Promise<void>) | null;
   monitorTimer: ReturnType<typeof setInterval> | null;
@@ -42,13 +44,23 @@ interface Slot {
   monitorGen: number;
 }
 
+/** Per-robot mission metadata (labels, icon, tint class). */
+const MISSION: Record<RobotKey, { name: string; label: string; chip: string; icon: IconName }> = {
+  a: { name: '로봇 A', label: '흔들기', chip: 'A 흔들기', icon: 'shake' },
+  b: { name: '로봇 B', label: '빛 비추기', chip: 'B 빛 비추기', icon: 'bulb' },
+  c: { name: '로봇 C', label: '색 맞추기', chip: 'C 색 맞추기', icon: 'dots' },
+};
+
 export function mountApp(root: HTMLElement): void {
   const settings: Settings = loadSettings();
+  settings.minutes = Math.min(180, Math.max(1, Math.round(settings.minutes || 1)));
   const audio = new WebAudioAlarm();
   const robots = {} as RobotSet;
   const slots = {} as Record<RobotKey, Slot>;
-  const accelHistory: number[] = [];
   let snap: EngineSnapshot | null = null;
+  let settingsOpen = false;
+  let armedAt: number | null = null;
+  let dismissedAt: number | null = null;
 
   root.innerHTML = template();
 
@@ -70,11 +82,12 @@ export function mountApp(root: HTMLElement): void {
   }
 
   // ---------- robots ----------
-  const NAMES: Record<RobotKey, string> = { a: '로봇 A', b: '로봇 B', c: '로봇 C' };
   const acceptAllEl = $<HTMLInputElement>('accept-all');
 
   function setError(key: RobotKey, msg: string) {
-    $(`err-${key}`).textContent = msg;
+    const el = $(`err-${key}`);
+    el.textContent = msg;
+    el.hidden = !msg;
   }
 
   function installRobot(key: RobotKey) {
@@ -91,6 +104,9 @@ export function mountApp(root: HTMLElement): void {
       robot,
       connecting: false,
       powering: false,
+      offText: '연결 안 됨',
+      volt: null,
+      live: null,
       unsubDisc: () => {},
       stopMonitor: null,
       monitorTimer: null,
@@ -99,23 +115,14 @@ export function mountApp(root: HTMLElement): void {
     };
     slot.unsubDisc = robot.onDisconnect(() => {
       stopMonitor(slot);
-      setStatus(key, '연결 끊김', 'bad');
-      $(`name-${key}`).textContent = '–';
+      slot.offText = '연결 끊김';
+      slot.live = null;
       setError(key, '');
       refreshControls();
     });
     slots[key] = slot;
-    setStatus(key, '연결 안 됨', '');
-    $(`name-${key}`).textContent = '–';
-    $(`volt-${key}`).textContent = '–';
     setError(key, '');
     refreshControls();
-  }
-
-  function setStatus(key: RobotKey, text: string, cls: string) {
-    const el = $(`status-${key}`);
-    el.textContent = text;
-    el.className = `status ${cls}`;
   }
 
   function connect(key: RobotKey) {
@@ -126,7 +133,6 @@ export function mountApp(root: HTMLElement): void {
     otherSlots.forEach(stopMonitor);
     setError(key, '');
     slot.connecting = true;
-    setStatus(key, '연결 중…', 'warn');
     refreshControls();
     // NOTE: robot.connect() is invoked synchronously inside the click handler (user gesture).
     const p = slot.robot.connect();
@@ -140,13 +146,11 @@ export function mountApp(root: HTMLElement): void {
           installRobot(key);
           const dupMsg = '이미 다른 슬롯에 연결된 로봇입니다. 다른 BOLT를 선택하세요.';
           setError(key, dupMsg);
-          addLog(`${NAMES[key]}: ${dupMsg} (${dupLabel})`);
+          addLog(`${MISSION[key].name}: ${dupMsg} (${dupLabel})`);
           return;
         }
         await slot.robot.wake();
-        setStatus(key, '연결됨', 'ok');
-        $(`name-${key}`).textContent = slot.robot.name || '–';
-        addLog(`${NAMES[key]} 연결됨 (${slot.robot.name || '이름 없음'})`);
+        addLog(`${MISSION[key].name} 연결됨 (${slot.robot.name || '이름 없음'})`);
         await readBattery(slot);
         if (slot.batteryTimer) clearInterval(slot.batteryTimer);
         slot.batteryTimer = setInterval(() => {
@@ -158,10 +162,9 @@ export function mountApp(root: HTMLElement): void {
       } catch (e) {
         if (slot.robot.connected) await slot.robot.disconnect().catch(() => {});
         const msg = (e as Error).message ?? String(e);
-        setStatus(key, '연결 실패', 'bad');
-        $(`name-${key}`).textContent = '–';
+        slot.offText = '연결 실패';
         setError(key, `연결 실패: ${msg}`);
-        addLog(`${NAMES[key]} 연결 실패: ${msg}`);
+        addLog(`${MISSION[key].name} 연결 실패: ${msg}`);
       } finally {
         slot.connecting = false;
         if (engine.getState() === 'IDLE') {
@@ -175,7 +178,8 @@ export function mountApp(root: HTMLElement): void {
   async function readBattery(slot: Slot) {
     try {
       const v = await slot.robot.getBatteryVoltage();
-      $(`volt-${slot.key}`).textContent = `${v.toFixed(2)} V`;
+      slot.volt = `${v.toFixed(2)} V`;
+      renderRobots();
     } catch {
       /* ignore */
     }
@@ -190,7 +194,7 @@ export function mountApp(root: HTMLElement): void {
       slot.robot
         .startAccelStream(100, (s) => {
           if (gen !== slot.monitorGen) return;
-          pushAccel(Math.hypot(s.x, s.y, s.z));
+          setLive('a', `${Math.hypot(s.x, s.y, s.z).toFixed(2)} g`);
         })
         .then((stop) => {
           if (gen !== slot.monitorGen) void stop().catch(() => {});
@@ -205,7 +209,7 @@ export function mountApp(root: HTMLElement): void {
         slot.robot
           .readAmbientLight()
           .then((v) => {
-            if (gen === slot.monitorGen) setLight(v);
+            if (gen === slot.monitorGen) setLive('b', `조도 ${Math.round(v)}`);
           })
           .catch(() => {})
           .finally(() => (busy = false));
@@ -222,257 +226,381 @@ export function mountApp(root: HTMLElement): void {
     if (s) void s().catch(() => {});
   }
 
-  function pushAccel(mag: number) {
-    $('accel-num').textContent = `${mag.toFixed(2)} g (편차 ${Math.abs(mag - 1).toFixed(2)})`;
-    accelHistory.push(mag);
-    if (accelHistory.length > 120) accelHistory.shift();
-    drawGraph();
-  }
-  function setLight(v: number) {
-    $('light-num').textContent = String(Math.round(v));
+  function setLive(key: RobotKey, text: string) {
+    if (slots[key].live === text) return;
+    slots[key].live = text;
+    renderRobot(key);
   }
 
-  function drawGraph() {
-    const c = $<HTMLCanvasElement>('accel-graph');
-    const g = c.getContext('2d');
-    if (!g) return;
-    const w = c.width, h = c.height;
-    g.clearRect(0, 0, w, h);
-    const max = 4;
-    const y = (v: number) => h - (Math.min(v, max) / max) * h;
-    g.strokeStyle = '#f59e0b';
-    g.setLineDash([4, 4]);
-    for (const lv of [1 + settings.config.shakeThresholdG]) {
-      g.beginPath();
-      g.moveTo(0, y(lv));
-      g.lineTo(w, y(lv));
-      g.stroke();
-    }
-    g.setLineDash([]);
-    g.strokeStyle = '#38bdf8';
-    g.beginPath();
-    accelHistory.forEach((v, i) => {
-      const x = (i / 119) * w;
-      if (i === 0) g.moveTo(x, y(v));
-      else g.lineTo(x, y(v));
-    });
-    g.stroke();
+  // ---------- robot status rendering ----------
+  function robotTone(slot: Slot): Tone {
+    if (slot.connecting || slot.powering) return 'warn';
+    return slot.robot.connected ? 'ok' : 'bad';
+  }
+
+  function renderRobot(k: RobotKey) {
+    const slot = slots[k];
+    if (!slot) return;
+    const r = slot.robot;
+    const tone = robotTone(slot);
+    let text: string;
+    if (slot.connecting) text = '연결 중…';
+    else if (slot.powering) text = '전원 끄는 중…';
+    else if (r.connected) text = [slot.volt, slot.live].filter(Boolean).join(' · ') || '연결됨';
+    else text = slot.offText;
+    $(`name-${k}`).textContent = r.connected && r.name ? `· ${r.name}` : '';
+    setStatus(`status-${k}`, tone, text);
+    setStatus(`mbatt-${k}`, tone, r.connected ? (slot.volt ?? '연결됨') : slot.offText);
+    $(`chip-${k}`).dataset.tone = tone;
+  }
+
+  function setStatus(id: string, tone: Tone, text: string) {
+    const el = $(id);
+    el.dataset.tone = tone;
+    el.lastElementChild!.textContent = text;
+  }
+
+  function renderRobots() {
+    for (const k of ROBOT_KEYS) renderRobot(k);
+    const n = ROBOT_KEYS.filter((k) => slots[k]?.robot.connected).length;
+    const pill = $('robot-pill');
+    pill.dataset.tone = n === 3 ? 'ok' : 'warn';
+    pill.lastElementChild!.textContent = n === 3 ? '로봇 3대 연결됨' : `로봇 ${n}/3 연결됨`;
   }
 
   // ---------- engine → UI ----------
   engine.onChange((s) => {
     const prev = snap?.state;
     snap = s;
-    render(s);
     if (prev !== s.state) onStateChange(s.state, prev);
-    if (s.state === 'RINGING' && !s.done.a) pushAccel(s.accelMag);
-    if (s.state === 'RINGING' && s.lightValue !== null) setLight(s.lightValue);
+    render(s);
   });
 
-  function onStateChange(state: string, prev: string | undefined) {
+  function onStateChange(state: AlarmState, prev: AlarmState | undefined) {
     if (state === 'ARMED') {
+      armedAt = Date.now();
       for (const k of ROBOT_KEYS) stopMonitor(slots[k]);
     }
+    if (state === 'RINGING' || state === 'DISMISSED') {
+      settingsOpen = false; // missions need the main screen
+      closeSound();
+    }
+    if (state === 'DISMISSED') dismissedAt = Date.now();
     if (state === 'IDLE' && prev !== undefined) {
+      armedAt = dismissedAt = null;
       for (const k of ROBOT_KEYS) if (slots[k].robot.connected) startMonitor(slots[k]);
     }
+    showView();
     refreshControls();
   }
 
+  function showView() {
+    const st = engine.getState();
+    const views: Record<string, boolean> = {
+      'view-settings': settingsOpen,
+      'view-home': !settingsOpen && st === 'IDLE',
+      'view-armed': !settingsOpen && st === 'ARMED',
+      'view-ringing': !settingsOpen && st === 'RINGING',
+      'view-done': !settingsOpen && st === 'DISMISSED',
+    };
+    for (const [id, on] of Object.entries(views)) $(id).hidden = !on;
+    $('back').hidden = !settingsOpen;
+    $('title').textContent = settingsOpen ? '설정' : '알람';
+    $('robot-pill').hidden = settingsOpen || st !== 'IDLE';
+    $('armed-pill').hidden = settingsOpen || st !== 'ARMED';
+    $('stop').hidden = settingsOpen || st !== 'RINGING';
+    $('open-settings').hidden = settingsOpen || st === 'RINGING' || st === 'DISMISSED';
+  }
+
+  function openSettings(open: boolean) {
+    settingsOpen = open;
+    showView();
+    window.scrollTo(0, 0);
+  }
+
   function render(s: EngineSnapshot) {
-    $('state').textContent = STATE_LABEL[s.state] ?? s.state;
-    $('state').dataset.state = s.state;
-    $('shake-bar').style.width = `${(s.shakeProgress * 100).toFixed(1)}%`;
-    $('shake-text').textContent = `${(s.shakeMs / 1000).toFixed(1)} / ${(settings.config.shakeTimeMs / 1000).toFixed(1)} 초`;
-    $('light-bar').style.width = `${(s.lightProgress * 100).toFixed(1)}%`;
-    $('light-text').textContent = `${(s.lightHeldMs / 1000).toFixed(1)} / ${(settings.config.lightHoldMs / 1000).toFixed(1)} 초`;
-    for (const k of ROBOT_KEYS) $(`done-${k}`).hidden = !s.done[k];
+    const cfg = settings.config;
+    const nDone = ROBOT_KEYS.filter((k) => s.done[k]).length;
+    $('ring-count').textContent = `${nDone} / 3`;
+    if (s.triggerAt) {
+      const c = clock12(s.triggerAt);
+      $('ring-time').textContent = c.hm;
+      $('done-rang').textContent = `${c.ampm} ${c.hm}`;
+    }
+    if (s.triggerAt && dismissedAt) $('done-took').textContent = elapsed(dismissedAt - s.triggerAt);
+
+    // mission cards
+    for (const k of ROBOT_KEYS) {
+      const card = $(`mcard-${k}`);
+      const done = s.done[k];
+      card.classList.toggle('done', done);
+      $(`mtile-${k}`).innerHTML = icon(done ? 'check' : MISSION[k].icon, 24, done ? 2.2 : 1.8);
+    }
+    const stat = (k: RobotKey, text: string) => {
+      const el = $(`mstat-${k}`);
+      const lost = s.disconnected[k] && !s.done[k];
+      el.textContent = s.done[k] ? '완료' : lost ? '연결 끊김' : text;
+      el.dataset.tone = s.done[k] ? 'ok' : lost ? 'bad' : '';
+    };
+    stat('a', `${(s.shakeMs / 1000).toFixed(1)} / ${(cfg.shakeTimeMs / 1000).toFixed(1)}초`);
+    $('mbar-a').style.width = `${(s.shakeProgress * 100).toFixed(1)}%`;
+    const lux = s.lightValue === null ? '' : `조도 ${Math.round(s.lightValue)} · `;
+    stat('b', `${lux}${(s.lightHeldMs / 1000).toFixed(1)} / ${(cfg.lightHoldMs / 1000).toFixed(1)}초`);
+    $('mbar-b').style.width = `${(s.lightProgress * 100).toFixed(1)}%`;
+    const c = s.color;
+    stat(
+      'c',
+      c.phase === 'showing'
+        ? c.step < 0 ? '곧 시작' : `보는 중 ${c.step + 1} / ${c.length}`
+        : c.phase === 'failed' ? '틀림' : `${c.input.length} / ${c.length}`,
+    );
+    $('mcard-c').classList.toggle('active', !s.done.c && c.phase !== 'idle');
     renderColor(s);
+
+    // reconnect banner (with direct reconnect buttons: a click is the required user gesture)
     const dc = ROBOT_KEYS.filter((k) => s.disconnected[k]);
-    const banner = $('reconnect');
-    banner.hidden = dc.length === 0;
-    banner.textContent = dc.length
-      ? `⚠ ${dc.map((k) => NAMES[k]).join(', ')} 연결이 끊겼습니다. 알람은 계속 울립니다. 해당 로봇의 '다시 연결' 버튼을 눌러 다시 연결하세요.`
+    $('reconnect').hidden = dc.length === 0;
+    $('reconnect-text').textContent = dc.length
+      ? `${dc.map((k) => MISSION[k].name).join(', ')} 연결이 끊겼습니다. 알람은 계속 울려요.`
       : '';
+    for (const k of ROBOT_KEYS) $(`reconnect-${k}`).hidden = !s.disconnected[k];
+
     refreshCountdown();
     refreshControls();
   }
 
   // ---------- color mission panel ----------
-  const colorBtns = $('color-buttons');
-  COLOR_PALETTE.forEach((c, i) => {
+  const pads = $('color-pads');
+  COLOR_PALETTE.forEach((col, i) => {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'color-btn';
-    btn.style.background = c.css;
-    btn.textContent = c.label;
+    btn.className = 'pad';
+    btn.style.background = col.css;
+    btn.style.color = col.fg;
+    btn.innerHTML = `<span>${col.label}</span><span class="pad-key">${i + 1}</span>`;
+    btn.setAttribute('aria-label', `${col.label} (${i + 1})`);
     btn.addEventListener('click', () => engine.colorInput(i));
-    colorBtns.append(btn);
+    pads.append(btn);
   });
   $('color-retry').addEventListener('click', () => engine.colorRetry());
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeSound();
+    if (engine.getState() !== 'RINGING' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+    if ((e.target as HTMLElement)?.closest?.('input, textarea, select')) return;
+    const n = Number(e.key);
+    if (n >= 1 && n <= COLOR_PALETTE.length) engine.colorInput(n - 1);
+  });
 
   function renderColor(s: EngineSnapshot) {
     const c = s.color;
-    const ringing = s.state === 'RINGING';
-    $('color-panel').hidden = !ringing;
-    let text = '';
+    let text = '로봇 C가 보여준 순서대로 누르세요';
+    let tone = '';
     if (c.phase === 'showing') {
-      text = c.step < 0
-        ? '곧 시작합니다 — 로봇 C를 보세요 👀'
-        : `로봇 C를 보세요… (${c.step + 1} / ${c.length})`;
-      if (s.disconnected.c) text = '로봇 C 연결이 끊겼습니다. 다시 연결하면 처음부터 다시 보여줍니다.';
-    } else if (c.phase === 'input') text = `본 순서대로 누르세요 (${c.input.length} / ${c.length})`;
-    else if (c.phase === 'failed') text = "❌ 틀렸습니다. '다시 하기'를 누르면 새 순서를 보여줍니다.";
-    else if (c.phase === 'done') text = '✅ 색 맞추기 완료!';
-    $('color-status').textContent = text;
-    $('color-text').textContent = c.phase === 'done' ? '완료' : c.phase === 'idle' ? '–' : `${c.attempt}번째 시도`;
+      text = c.step < 0 ? '곧 시작해요 — 로봇 C를 보세요' : `로봇 C를 보세요 · ${c.step + 1} / ${c.length}`;
+      if (s.disconnected.c) {
+        text = '로봇 C 연결이 끊겼어요. 다시 연결하면 처음부터 보여줘요.';
+        tone = 'bad';
+      }
+    } else if (c.phase === 'failed') {
+      text = "틀렸어요. '순서 다시 보기'를 누르면 새 순서를 보여줘요.";
+      tone = 'bad';
+    } else if (c.phase === 'done') {
+      text = '색 맞추기 완료!';
+      tone = 'ok';
+    }
+    const status = $('color-status');
+    status.textContent = text;
+    status.dataset.tone = tone;
 
-    const slotsEl = $('color-slots');
-    slotsEl.replaceChildren(
+    $('color-slots').replaceChildren(
       ...Array.from({ length: c.length }, (_, i) => {
         const d = document.createElement('span');
-        d.className = 'color-slot';
+        d.className = 'slot';
         const v = c.input[i];
         if (v !== undefined) d.style.background = COLOR_PALETTE[v].css;
         if (c.phase === 'failed' && i === c.input.length - 1) d.classList.add('wrong');
         return d;
       }),
     );
-    const canInput = ringing && c.phase === 'input';
-    colorBtns.querySelectorAll('button').forEach((b) => (b.disabled = !canInput));
-    const retry = $<HTMLButtonElement>('color-retry');
-    retry.hidden = !(ringing && (c.phase === 'input' || c.phase === 'failed'));
-    retry.classList.toggle('primary', c.phase === 'failed');
+    const canInput = s.state === 'RINGING' && c.phase === 'input';
+    pads.querySelectorAll('button').forEach((b) => (b.disabled = !canInput));
+    $<HTMLButtonElement>('color-retry').disabled = !(c.phase === 'input' || c.phase === 'failed');
   }
 
+  // ---------- countdowns ----------
   function refreshCountdown() {
+    const now = Date.now();
+    // home: preview of when the alarm would ring
+    if (settings.mode === 'time' && timeIn.value) {
+      const at = nextTimeOccurrence(timeIn.value, now);
+      $('time-sub').textContent = `${dayLabel(at, now)} · ${remaining(at - now)} 후`;
+    }
     const s = snap;
-    const el = $('countdown');
     if (s?.state === 'ARMED' && s.triggerAt) {
-      const left = Math.max(0, Math.round((s.triggerAt - Date.now()) / 1000));
-      const hh = Math.floor(left / 3600), mm = Math.floor((left % 3600) / 60), ss = left % 60;
-      el.textContent = `울리기까지 ${hh}시간 ${mm}분 ${ss}초 (${new Date(s.triggerAt).toLocaleString('ko-KR')})`;
-    } else el.textContent = '';
+      const c = clock12(s.triggerAt);
+      $('armed-day').textContent = `${dayLabel(s.triggerAt, now)} ${c.ampm}`;
+      $('armed-time').textContent = c.hm;
+      $('armed-left').textContent = `${remaining(s.triggerAt - now)} 후에 울려요`;
+      const start = armedAt ?? now;
+      const frac = Math.min(1, Math.max(0, (now - start) / Math.max(1, s.triggerAt - start)));
+      $('armed-bar').style.width = `${(frac * 100).toFixed(1)}%`;
+    }
   }
   setInterval(refreshCountdown, 1000);
 
   function refreshControls() {
     const st = engine.getState();
     const locked = st !== 'IDLE';
-    let anyConnecting = false;
+    let anyBusy = false;
+    let anyConnected = false;
     for (const k of ROBOT_KEYS) {
       const slot = slots[k];
       if (!slot) continue;
-      if (slot.connecting || slot.powering) anyConnecting = true;
+      if (slot.connecting || slot.powering) anyBusy = true;
       const r = slot.robot;
+      if (r.connected) anyConnected = true;
       const btn = $<HTMLButtonElement>(`connect-${k}`);
-      btn.textContent = r.connected ? '연결 해제' : (snap?.disconnected[k] ? '다시 연결' : '연결');
+      btn.textContent = r.connected ? '해제' : (snap?.disconnected[k] ? '다시 연결' : '연결');
+      btn.classList.toggle('accent', !r.connected);
       btn.disabled = slot.connecting || slot.powering || (locked && r.connected);
-      const pwr = $<HTMLButtonElement>(`power-${k}`);
-      pwr.disabled = !r.connected || locked || slot.connecting || slot.powering;
+      const rc = $<HTMLButtonElement>(`reconnect-${k}`);
+      rc.disabled = slot.connecting;
     }
-    acceptAllEl.disabled = locked || anyConnecting;
+    $<HTMLButtonElement>('power-all').disabled = locked || anyBusy || !anyConnected;
+    acceptAllEl.disabled = locked || anyBusy;
     $<HTMLButtonElement>('arm').disabled = locked;
-    $<HTMLButtonElement>('reset').hidden = st !== 'DISMISSED';
-    for (const id of ['shake-th', 'shake-th-n', 'shake-ms', 'shake-ms-n', 'light-th', 'light-hold', 'light-hold-n']) {
-      void id; // calibration stays editable while ringing as a safety valve
+    $<HTMLButtonElement>('capture').disabled = !robots.b?.connected;
+    renderRobots();
+  }
+
+  // ---------- header / navigation ----------
+  $('open-settings').addEventListener('click', () => openSettings(true));
+  $('open-settings-2').addEventListener('click', () => openSettings(true));
+  $('back').addEventListener('click', () => openSettings(false));
+  $('stop').addEventListener('click', () => engine.emergencyStop());
+  $('cancel').addEventListener('click', () => engine.emergencyStop());
+  $('reset').addEventListener('click', () => engine.reset());
+  $('log-toggle').addEventListener('click', () => {
+    const open = logEl.hidden;
+    logEl.hidden = !open;
+    $('log-toggle').setAttribute('aria-expanded', String(open));
+  });
+
+  // ---------- robot list (settings) ----------
+  function disconnectRobot(k: RobotKey) {
+    const r = slots[k].robot;
+    stopMonitor(slots[k]);
+    setError(k, '');
+    void r.disconnect().then(() => {
+      slots[k].offText = '연결 안 됨';
+      slots[k].live = null;
+      refreshControls();
+    });
+  }
+
+  async function powerOff(k: RobotKey) {
+    const slot = slots[k];
+    const r = slot.robot;
+    if (!r.connected || slot.powering || slot.connecting || engine.getState() !== 'IDLE') return;
+    slot.powering = true;
+    setError(k, '');
+    stopMonitor(slot);
+    refreshControls();
+    try {
+      await r.stop().catch(() => {});
+      try {
+        await r.deepSleep();
+      } catch (err) {
+        if (r.connected) await r.sleep();
+        else throw err;
+      }
+      if (r.connected) await r.disconnect().catch(() => {});
+      slot.offText = '연결 안 됨';
+      slot.volt = slot.live = null;
+      addLog(`${MISSION[k].name} 전원 끄기(Deep Sleep)`);
+    } catch (e) {
+      const msg = (e as Error).message ?? String(e);
+      setError(k, `전원 끄기 실패: ${msg}`);
+      addLog(`${MISSION[k].name} 전원 끄기 실패: ${msg}`);
+    } finally {
+      slot.powering = false;
+      refreshControls();
     }
   }
 
-  // ---------- connection panel ----------
   for (const k of ROBOT_KEYS) {
     $(`connect-${k}`).addEventListener('click', () => {
-      const r = slots[k].robot;
-      if (r.connected) {
-        stopMonitor(slots[k]);
-        setError(k, '');
-        void r.disconnect().then(() => {
-          setStatus(k, '연결 안 됨', '');
-          $(`name-${k}`).textContent = '–';
-          refreshControls();
-        });
-      } else connect(k);
+      if (slots[k].robot.connected) disconnectRobot(k);
+      else connect(k);
     });
-    $(`power-${k}`).addEventListener('click', async () => {
-      const slot = slots[k];
-      const r = slot.robot;
-      if (!r.connected || slot.powering || slot.connecting || engine.getState() !== 'IDLE') return;
-      slot.powering = true;
-      setError(k, '');
-      stopMonitor(slot);
-      refreshControls();
-      try {
-        await r.stop().catch(() => {});
-        try {
-          await r.deepSleep();
-        } catch (err) {
-          if (r.connected) await r.sleep();
-          else throw err;
-        }
-        if (r.connected) await r.disconnect().catch(() => {});
-        setStatus(k, '연결 안 됨', '');
-        $(`name-${k}`).textContent = '–';
-        $(`volt-${k}`).textContent = '–';
-        addLog(`${NAMES[k]} 전원 끄기(Deep Sleep)`);
-      } catch (e) {
-        const msg = (e as Error).message ?? String(e);
-        setError(k, `전원 끄기 실패: ${msg}`);
-        addLog(`${NAMES[k]} 전원 끄기 실패: ${msg}`);
-      } finally {
-        slot.powering = false;
-        refreshControls();
-      }
+    $(`reconnect-${k}`).addEventListener('click', () => {
+      if (!slots[k].robot.connected) connect(k);
     });
   }
+  $('power-all').addEventListener('click', async () => {
+    for (const k of ROBOT_KEYS) await powerOff(k);
+  });
   acceptAllEl.addEventListener('change', () => {
     for (const k of ROBOT_KEYS) {
       if (!slots[k].robot.connected && !slots[k].connecting && !slots[k].powering) installRobot(k);
     }
   });
-  if (!isWebBluetoothAvailable()) {
-    $('nobt').hidden = false;
-  }
+  if (!isWebBluetoothAvailable()) $('nobt').hidden = false;
 
-  // ---------- calibration ----------
+  // ---------- mission difficulty ----------
   type CfgKey = keyof Settings['config'];
-  function bind(rangeId: string, numId: string, key: CfgKey, scale = 1) {
-    const r = $<HTMLInputElement>(rangeId);
-    const n = $<HTMLInputElement>(numId);
-    const set = (v: number) => {
+  function bindSlider(id: string, key: CfgKey, scale: number, fmt: (v: number) => string) {
+    const r = $<HTMLInputElement>(id);
+    const out = $(`${id}-v`);
+    const show = (v: number) => (out.textContent = fmt(v));
+    r.value = String(settings.config[key] / scale);
+    show(Number(r.value));
+    r.addEventListener('input', () => {
+      const v = Number(r.value);
       settings.config[key] = v * scale;
-      r.value = String(v);
-      n.value = String(v);
+      show(v);
       saveSettings(settings);
-      drawGraph();
+      renderMissionSubs();
       if (snap) render(snap);
-    };
-    r.value = n.value = String(settings.config[key] / scale);
-    r.addEventListener('input', () => set(Number(r.value)));
-    n.addEventListener('change', () => {
-      const v = Number(n.value);
-      if (Number.isFinite(v)) set(v);
     });
-    return set;
   }
-  bind('shake-th', 'shake-th-n', 'shakeThresholdG');
-  bind('shake-ms', 'shake-ms-n', 'shakeTimeMs', 1000); // seconds in UI
-  const setLightTh = bind('light-th', 'light-th-n', 'lightThreshold');
-  bind('light-hold', 'light-hold-n', 'lightHoldMs', 1000);
-  bind('color-count', 'color-count-n', 'colorCount');
-  bind('color-int', 'color-int-n', 'colorIntervalMs', 1000);
+  bindSlider('shake-th', 'shakeThresholdG', 1, (v) => `${v.toFixed(1)} g`);
+  bindSlider('shake-ms', 'shakeTimeMs', 1000, (v) => `${v}초`);
+  bindSlider('light-hold', 'lightHoldMs', 1000, (v) => `${v}초`);
+  bindSlider('color-count', 'colorCount', 1, (v) => `${v}개`);
+  bindSlider('color-int', 'colorIntervalMs', 1000, (v) => `${v}초`);
 
-  function showBaseline() {
-    $('baseline').textContent = settings.baseline === null ? '아직 측정 안 됨' : `어두운 기준값: ${settings.baseline}`;
+  const lightThIn = $<HTMLInputElement>('light-th');
+  function setLightTh(v: number) {
+    settings.config.lightThreshold = v;
+    lightThIn.value = String(v);
+    saveSettings(settings);
+    showBaseline();
+    renderMissionSubs();
+  }
+  lightThIn.value = String(settings.config.lightThreshold);
+  lightThIn.addEventListener('change', () => {
+    const v = Number(lightThIn.value);
+    if (Number.isFinite(v) && v >= 0) setLightTh(Math.round(v));
+    else lightThIn.value = String(settings.config.lightThreshold);
+  });
+
+  function showBaseline(msg?: string) {
+    $('baseline').textContent = msg
+      ?? (settings.baseline === null
+        ? `아직 측정 안 됨 · 기준 ${settings.config.lightThreshold}`
+        : `어두운 값 ${settings.baseline} → 기준 ${settings.config.lightThreshold}`);
   }
   showBaseline();
   $('capture').addEventListener('click', async () => {
     const r = robots.b;
     if (!r.connected) {
-      $('baseline').textContent = '로봇 B를 먼저 연결하세요.';
+      showBaseline('로봇 B를 먼저 연결하세요.');
       return;
     }
     const btn = $<HTMLButtonElement>('capture');
     btn.disabled = true;
+    showBaseline('측정 중…');
     try {
       const vals: number[] = [];
       await r.clearMatrix().catch(() => {});
@@ -484,52 +612,108 @@ export function mountApp(root: HTMLElement): void {
       settings.baseline = base;
       const th = thresholdFromBaseline(base);
       setLightTh(th);
-      showBaseline();
       addLog(`어두운 기준값 ${base} → 조도 임계값 ${th}`);
     } catch (e) {
-      $('baseline').textContent = `측정 실패: ${(e as Error).message ?? e}`;
+      showBaseline(`측정 실패: ${(e as Error).message ?? e}`);
     } finally {
-      btn.disabled = false;
+      btn.disabled = !robots.b.connected;
     }
   });
 
-  // ---------- alarm setting ----------
-  const modeRadios = document.querySelectorAll<HTMLInputElement>('input[name=mode]');
-  modeRadios.forEach((m) => {
-    m.checked = m.value === settings.mode;
-    m.addEventListener('change', () => {
-      settings.mode = m.value as Settings['mode'];
-      saveSettings(settings);
-      syncMode();
-    });
-  });
-  const timeIn = $<HTMLInputElement>('time');
-  const minIn = $<HTMLInputElement>('minutes');
-  timeIn.value = settings.time;
-  minIn.value = String(settings.minutes);
-  timeIn.addEventListener('change', () => { settings.time = timeIn.value; saveSettings(settings); });
-  minIn.addEventListener('change', () => { settings.minutes = Number(minIn.value); saveSettings(settings); });
-  function syncMode() {
-    timeIn.disabled = settings.mode !== 'time';
-    minIn.disabled = settings.mode !== 'countdown';
+  function renderMissionSubs() {
+    const c = settings.config;
+    $('msub-a').textContent = `${c.shakeThresholdG.toFixed(1)} g 이상으로 ${c.shakeTimeMs / 1000}초`;
+    $('msub-b').textContent = `조도 ${c.lightThreshold} 이상 ${c.lightHoldMs / 1000}초 유지`;
+    $('msub-c').textContent = `색 ${c.colorCount}개 순서 맞추기`;
   }
+  renderMissionSubs();
+
+  // ---------- alarm time ----------
+  const timeIn = $<HTMLInputElement>('time');
+  timeIn.value = settings.time;
+  function syncTime() {
+    const c = clock12FromHHMM(timeIn.value || '07:00');
+    $('ampm').textContent = c.ampm;
+    $('time-btn').textContent = c.hm;
+  }
+  syncTime();
+  $('time-btn').addEventListener('click', () => {
+    try {
+      timeIn.showPicker();
+    } catch {
+      timeIn.focus();
+    }
+  });
+  timeIn.addEventListener('change', () => {
+    if (!timeIn.value) return;
+    settings.time = timeIn.value;
+    saveSettings(settings);
+    syncTime();
+    refreshCountdown();
+  });
+
+  function syncMode() {
+    const isTime = settings.mode === 'time';
+    $('mode-time').setAttribute('aria-pressed', String(isTime));
+    $('mode-countdown').setAttribute('aria-pressed', String(!isTime));
+    $('time-pane').hidden = !isTime;
+    $('delay-pane').hidden = isTime;
+    $('minutes-val').textContent = String(settings.minutes);
+    refreshCountdown();
+  }
+  function setMode(m: Settings['mode']) {
+    settings.mode = m;
+    saveSettings(settings);
+    syncMode();
+  }
+  $('mode-time').addEventListener('click', () => setMode('time'));
+  $('mode-countdown').addEventListener('click', () => setMode('countdown'));
+  const stepMinutes = (d: number) => {
+    settings.minutes = Math.min(180, Math.max(1, settings.minutes + d));
+    saveSettings(settings);
+    syncMode();
+  };
+  $('min-dec').addEventListener('click', () => stepMinutes(-1));
+  $('min-inc').addEventListener('click', () => stepMinutes(1));
   syncMode();
 
+  // ---------- sound dialog ----------
+  const dialog = $('sound-dialog');
   const fileIn = $<HTMLInputElement>('alarm-file');
-  const fileNameEl = $('alarm-file-name');
   const previewBtn = $<HTMLButtonElement>('alarm-preview');
-  const clearFileBtn = $<HTMLButtonElement>('alarm-clear');
   function syncAudioUi() {
-    fileNameEl.textContent = audio.getFileName() ?? '기본 비프음';
-    previewBtn.textContent = audio.playing ? '정지' : '미리 듣기';
+    const name = audio.getFileName();
+    $('sound-name').textContent = name ?? '기본 비프음';
+    $('sound-current').textContent = name ?? '기본 비프음';
+    $('sound-kind').textContent = name ? '내 파일' : '기본';
+    $('alarm-clear').hidden = !name;
+    previewBtn.innerHTML = audio.playing ? STOP_GLYPH : PLAY_GLYPH;
+    previewBtn.setAttribute('aria-label', audio.playing ? '정지' : '미리 듣기');
   }
   syncAudioUi();
 
-  fileIn.addEventListener('change', async () => {
-    const msg = $('arm-msg');
+  function openSound() {
+    $('sound-msg').textContent = '';
+    dialog.hidden = false;
+    $('sound-close').focus();
+  }
+  function closeSound() {
+    if (dialog.hidden) return;
+    if (audio.playing && engine.getState() !== 'RINGING') audio.stop();
+    dialog.hidden = true;
+    syncAudioUi();
+  }
+  $('open-sound').addEventListener('click', openSound);
+  $('sound-close').addEventListener('click', closeSound);
+  $('sound-done').addEventListener('click', closeSound);
+  dialog.addEventListener('click', (e) => {
+    if (e.target === dialog) closeSound();
+  });
+
+  async function loadFile(f: File | null) {
+    const msg = $('sound-msg');
     msg.textContent = '';
     if (audio.playing) audio.stop();
-    const f = fileIn.files?.[0] ?? null;
     const res = await audio.setFile(f);
     if (!res.ok) {
       fileIn.value = '';
@@ -540,10 +724,24 @@ export function mountApp(root: HTMLElement): void {
       addLog(`알람음 선택: ${f.name}`);
     }
     syncAudioUi();
+  }
+  fileIn.addEventListener('change', () => void loadFile(fileIn.files?.[0] ?? null));
+  const drop = $('alarm-drop');
+  drop.addEventListener('click', () => fileIn.click());
+  drop.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    drop.classList.add('over');
+  });
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault();
+    drop.classList.remove('over');
+    const f = e.dataTransfer?.files?.[0];
+    if (f) void loadFile(f);
   });
 
   previewBtn.addEventListener('click', async () => {
-    const msg = $('arm-msg');
+    const msg = $('sound-msg');
     msg.textContent = '';
     if (audio.playing) {
       audio.stop();
@@ -565,15 +763,16 @@ export function mountApp(root: HTMLElement): void {
     syncAudioUi();
   });
 
-  clearFileBtn.addEventListener('click', () => {
+  $('alarm-clear').addEventListener('click', () => {
     if (audio.playing) audio.stop();
     audio.clearFile();
     fileIn.value = '';
-    $('arm-msg').textContent = '';
+    $('sound-msg').textContent = '';
     syncAudioUi();
     addLog('알람음: 기본 비프음으로 복원');
   });
 
+  // ---------- arm ----------
   $('arm').addEventListener('click', async () => {
     const msg = $('arm-msg');
     msg.textContent = '';
@@ -592,141 +791,256 @@ export function mountApp(root: HTMLElement): void {
     syncAudioUi();
     const missing = ROBOT_KEYS.filter((k) => !robots[k].connected);
     if (missing.length) {
-      msg.textContent = `${missing.map((k) => NAMES[k]).join(', ')}를 먼저 연결하세요.`;
+      msg.textContent = `${missing.map((k) => MISSION[k].name).join(', ')}를 먼저 연결하세요. (설정 › 로봇)`;
       return;
     }
     const now = Date.now();
     let at: number;
     if (settings.mode === 'time') {
-      if (!timeIn.value) { msg.textContent = '시간을 입력하세요.'; return; }
+      if (!timeIn.value) {
+        msg.textContent = '시간을 입력하세요.';
+        return;
+      }
       at = nextTimeOccurrence(timeIn.value, now);
     } else {
-      const m = Number(minIn.value);
-      if (!(m > 0)) { msg.textContent = '분을 올바르게 입력하세요.'; return; }
-      at = now + m * 60_000;
+      at = now + settings.minutes * 60_000;
     }
     engine.arm(at);
   });
-  $('stop').addEventListener('click', () => {
-    engine.emergencyStop();
-    syncAudioUi();
-  });
-  $('reset').addEventListener('click', () => {
-    engine.reset();
-    syncAudioUi();
-  });
 
   // ---------- init ----------
-  installRobot('a');
-  installRobot('b');
-  installRobot('c');
-  drawGraph();
+  for (const k of ROBOT_KEYS) installRobot(k);
   snap = engine.snapshot();
+  showView();
   render(snap);
-  refreshControls();
 }
 
-function slotHtml(key: RobotKey, title: string, readout: string): string {
+// ---------- markup ----------
+
+function statusLine(id: string, text: string): string {
+  return `<span id="${id}" class="status" data-tone="bad"><span class="dot"></span><span>${text}</span></span>`;
+}
+
+function missionRow(k: RobotKey): string {
+  const m = MISSION[k];
   return `
-  <section class="card slot">
-    <h3>${title}</h3>
-    <div class="row">
-      <button id="connect-${key}" class="primary">연결</button>
-      <button id="power-${key}" type="button" disabled>전원 끄기</button>
+  <div class="row-item">
+    <div class="tile tile-${k}">${icon(m.icon)}</div>
+    <div class="grow col"><span class="strong">${m.chip}</span><span class="muted sm" id="msub-${k}"></span></div>
+    ${statusLine(`mbatt-${k}`, '연결 안 됨')}
+  </div>`;
+}
+
+function missionCard(k: RobotKey, withBar: boolean): string {
+  const m = MISSION[k];
+  return `
+  <div id="mcard-${k}" class="mcard">
+    <div class="tile tile-lg tile-${k}" id="mtile-${k}">${icon(m.icon, 24)}</div>
+    <div class="grow col gap-10">
+      <div class="mcard-head"><span class="strong">${m.chip}</span><span id="mstat-${k}" class="mstat num"></span></div>
+      ${withBar ? `<div class="track"><div id="mbar-${k}" class="fill fill-${k}"></div></div>` : ''}
     </div>
-    <small>전원 끄기(Deep Sleep) 시 충전기에 올리거나 깨울 때까지 꺼집니다.</small>
-    <div class="kv"><span>상태</span><b id="status-${key}" class="status">연결 안 됨</b></div>
-    <div class="kv"><span>장치 이름</span><b id="name-${key}">–</b></div>
-    <div class="kv"><span>배터리 전압</span><b id="volt-${key}">–</b></div>
-    ${readout}
-    <div id="err-${key}" class="warn-text"></div>
-  </section>`;
+  </div>`;
+}
+
+function robotRow(k: RobotKey): string {
+  return `
+  <div class="row-item">
+    <div class="tile tile-${k} letter">${k.toUpperCase()}</div>
+    <div class="grow col gap-3">
+      <span class="strong">${MISSION[k].label} <span class="muted normal" id="name-${k}"></span></span>
+      ${statusLine(`status-${k}`, '연결 안 됨')}
+      <span id="err-${k}" class="err-text" hidden></span>
+    </div>
+    <button type="button" id="connect-${k}" class="btn-sm accent">연결</button>
+  </div>`;
+}
+
+function sliderRow(id: string, label: string, min: number, max: number, step: number): string {
+  return `
+  <div class="slider-row">
+    <div class="slider-head"><label for="${id}">${label}</label><span id="${id}-v" class="val num"></span></div>
+    <input id="${id}" type="range" min="${min}" max="${max}" step="${step}" />
+  </div>`;
 }
 
 function template(): string {
+  const divider = '<div class="divider"></div>';
   return `
-<header>
-  <h1>행동 유도형 스마트 알람</h1>
-  <button id="stop" class="stop">🛑 비상 정지</button>
+<div class="page">
+<header class="topbar">
+  <button type="button" id="back" class="icon-btn ghost" aria-label="뒤로" hidden>${icon('chevronLeft', 22, 2)}</button>
+  <h1 id="title" class="grow">알람</h1>
+  <span id="robot-pill" class="pill status" data-tone="warn"><span class="dot"></span><span></span></span>
+  <span id="armed-pill" class="pill pill-armed" hidden>${icon('bell', 16, 2)}알람 켜짐</span>
+  <button type="button" id="stop" class="btn-danger" hidden>${icon('stop', 16, 2.2)}비상 정지</button>
+  <button type="button" id="open-settings" class="icon-btn" aria-label="설정">${icon('gear')}</button>
 </header>
-<div id="nobt" class="warn" hidden>이 브라우저는 Web Bluetooth를 지원하지 않습니다. Chrome 또는 Edge에서 열어 주세요.</div>
-<div id="reconnect" class="warn" hidden></div>
-<div class="statebox"><div id="state" data-state="IDLE"></div><div id="countdown"></div>
-  <button id="reset" hidden>확인(대기 상태로)</button></div>
 
-<section id="color-panel" class="card color-panel" hidden>
-  <h2>🎨 색 맞추기 (로봇 C)</h2>
-  <div id="color-status" class="color-status"></div>
-  <div id="color-slots" class="color-slots"></div>
-  <div id="color-buttons" class="color-buttons"></div>
-  <div class="row"><button id="color-retry" type="button" hidden>🔄 다시 하기</button></div>
-</section>
-
-<div class="row">
-  <label class="inline"><input type="checkbox" id="accept-all" /> 장치 이름 필터 해제 (전체 BLE 검색)</label>
-</div>
-<div class="grid">
-${slotHtml('a', '로봇 A (흔들기)', `
-    <div class="kv"><span>가속도 크기</span><b id="accel-num">–</b></div>
-    <canvas id="accel-graph" width="300" height="80"></canvas>`)}
-${slotHtml('b', '로봇 B (조도)', `
-    <div class="kv"><span>조도 값</span><b id="light-num">–</b></div>`)}
-${slotHtml('c', '로봇 C (색 맞추기)', `
-    <small>움직이지 않는 로봇입니다. 침대에서 잘 보이는 곳에 고정해 두세요.</small>`)}
+<div id="nobt" class="banner" hidden>${icon('alert', 20)}<span>이 브라우저는 Web Bluetooth를 지원하지 않아요. Chrome 또는 Edge에서 열어 주세요.</span></div>
+<div id="reconnect" class="banner" hidden>${icon('alert', 20)}<span id="reconnect-text" class="grow"></span>
+  ${(['a', 'b', 'c'] as RobotKey[]).map((k) => `<button type="button" id="reconnect-${k}" class="btn-sm accent" hidden>${MISSION[k].name} 다시 연결</button>`).join('')}
 </div>
 
-<section class="card">
-  <h2>진행 상황 <small>(세 미션 모두 완료해야 해제)</small></h2>
-  <div class="kv"><span>흔들기 (A) <b id="done-a" class="done-mark" hidden>✅</b></span><span id="shake-text"></span></div>
-  <div class="bar"><div id="shake-bar"></div></div>
-  <div class="kv"><span>밝기 유지 (B) <b id="done-b" class="done-mark" hidden>✅</b></span><span id="light-text"></span></div>
-  <div class="bar"><div id="light-bar" class="light"></div></div>
-  <div class="kv"><span>색 맞추기 (C) <b id="done-c" class="done-mark" hidden>✅</b></span><span id="color-text">–</span></div>
-</section>
-
-<div class="grid">
-<section class="card">
-  <h2>보정 (Calibration)</h2>
-  <label class="field">흔들기 임계값 (1g에서의 편차, g)
-    <span><input type="range" id="shake-th" min="0.2" max="4" step="0.1" /><input type="number" id="shake-th-n" min="0.2" max="4" step="0.1" /></span></label>
-  <label class="field">흔들기 필요 시간 (초, 누적)
-    <span><input type="range" id="shake-ms" min="1" max="15" step="0.5" /><input type="number" id="shake-ms-n" min="1" max="60" step="0.5" /></span></label>
-  <label class="field">조도 임계값
-    <span><input type="range" id="light-th" min="0" max="5000" step="5" /><input type="number" id="light-th-n" min="0" step="5" /></span></label>
-  <div class="row"><button id="capture">현재 어두운 값 측정</button><span id="baseline"></span></div>
-  <small>임계값 = max(기준값×3, 기준값+50). 값은 직접 수정할 수 있습니다.</small>
-  <label class="field">밝기 유지 시간 (초)
-    <span><input type="range" id="light-hold" min="1" max="30" step="0.5" /><input type="number" id="light-hold-n" min="1" max="120" step="0.5" /></span></label>
-  <label class="field">색 개수 (로봇 C)
-    <span><input type="range" id="color-count" min="3" max="4" step="1" /><input type="number" id="color-count-n" min="3" max="4" step="1" /></span></label>
-  <label class="field">색 표시 간격 (초)
-    <span><input type="range" id="color-int" min="2" max="3" step="0.5" /><input type="number" id="color-int-n" min="1" max="5" step="0.5" /></span></label>
-</section>
-
-<section class="card">
-  <h2>알람 설정</h2>
-  <label class="inline"><input type="radio" name="mode" value="time" /> 시각 지정</label>
-  <input type="time" id="time" />
-  <br />
-  <label class="inline"><input type="radio" name="mode" value="countdown" /> 지연 기능 (분 후)</label>
-  <input type="number" id="minutes" min="0.1" step="0.5" /> 분
-  <div class="audio-box">
-    <div class="kv"><span>알람음</span><b id="alarm-file-name">기본 비프음</b></div>
-    <div class="row">
-      <input type="file" id="alarm-file" accept="audio/*" />
+<main id="view-home" class="view home-grid">
+  <section class="hero" aria-label="알람 시각">
+    <div class="seg" role="group" aria-label="알람 방식">
+      <button type="button" id="mode-time" class="seg-btn">시각 지정</button>
+      <button type="button" id="mode-countdown" class="seg-btn">N분 후</button>
     </div>
-    <div class="row">
-      <button id="alarm-preview" type="button">미리 듣기</button>
-      <button id="alarm-clear" type="button">기본 비프음으로 복원</button>
+    <div id="time-pane" class="time-pane">
+      <div class="time-row">
+        <span id="ampm" class="ampm">오전</span>
+        <button type="button" id="time-btn" class="big-time num" aria-label="알람 시각 변경">07:00</button>
+      </div>
+      <label class="vh" for="time">알람 시각</label>
+      <input type="time" id="time" class="vh" />
+      <p id="time-sub" class="sub"></p>
     </div>
+    <div id="delay-pane" class="time-pane" hidden>
+      <div class="stepper">
+        <button type="button" id="min-dec" class="step-btn" aria-label="1분 줄이기">−</button>
+        <span id="minutes-val" class="big-time num minutes">15</span>
+        <button type="button" id="min-inc" class="step-btn" aria-label="1분 늘리기">+</button>
+      </div>
+      <p class="sub">분 후에 울려요</p>
+    </div>
+    <button type="button" id="arm" class="btn-accent btn-xl">${icon('bell', 22, 2)}알람 켜기</button>
+    <p id="arm-msg" class="warn-text" role="status"></p>
+  </section>
+
+  <aside class="side">
+    <div class="group">
+      <h2 class="group-title">끄려면 세 미션을 모두 완료</h2>
+      <div class="list">${missionRow('a')}${divider}${missionRow('b')}${divider}${missionRow('c')}</div>
+    </div>
+    <div class="list">
+      <button type="button" id="open-sound" class="list-link">
+        <span class="muted-icon">${icon('music', 20)}</span><span class="grow">알람음</span>
+        <span id="sound-name" class="muted sm"></span><span class="faint">${icon('chevronRight', 18, 2)}</span>
+      </button>
+      ${divider}
+      <button type="button" id="open-settings-2" class="list-link">
+        <span class="muted-icon">${icon('sliders', 20)}</span><span class="grow">로봇 연결 · 미션 난이도</span>
+        <span class="faint">${icon('chevronRight', 18, 2)}</span>
+      </button>
+    </div>
+  </aside>
+</main>
+
+<main id="view-armed" class="view armed" hidden>
+  <div class="armed-center">
+    <div class="armed-clock">
+      <span id="armed-day" class="sub-lg"></span>
+      <span id="armed-time" class="huge num">07:00</span>
+      <span id="armed-left" class="sub-lg light"></span>
+    </div>
+    <div class="track track-wide"><div id="armed-bar" class="fill fill-accent"></div></div>
+    <div class="chips">
+      ${(['a', 'b', 'c'] as RobotKey[]).map((k) => `<span id="chip-${k}" class="chip status" data-tone="ok"><span class="dot"></span>${MISSION[k].chip}</span>`).join('')}
+    </div>
+    <button type="button" id="cancel" class="btn-secondary btn-lg">알람 취소</button>
   </div>
-  <div class="row"><button id="arm" class="primary big">알람 설정</button></div>
-  <div id="arm-msg" class="warn-text"></div>
-</section>
+  <p class="footnote">${icon('info', 18)}이 탭을 닫거나 음소거하지 마세요. 로봇은 충전 크래들에서 내려 두세요.</p>
+</main>
+
+<main id="view-ringing" class="view ring-grid" hidden>
+  <section class="ring-left" aria-label="미션 진행">
+    <div class="ring-head">
+      <span id="ring-time" class="ring-time num">07:00</span>
+      <p class="sub-lg light">세 미션을 모두 끝내야 꺼져요 · <b id="ring-count">0 / 3</b></p>
+    </div>
+    <div class="mcards">${missionCard('a', true)}${missionCard('b', true)}${missionCard('c', false)}</div>
+  </section>
+  <section class="color-panel" aria-labelledby="color-title">
+    <div class="col gap-12">
+      <h2 id="color-title" class="panel-title">색 맞추기</h2>
+      <p id="color-status" class="panel-sub" role="status"></p>
+      <div id="color-slots" class="slots" aria-label="입력한 색"></div>
+    </div>
+    <div id="color-pads" class="pads"></div>
+    <button type="button" id="color-retry" class="btn-ghost">${icon('retry', 16, 2)}순서 다시 보기</button>
+  </section>
+</main>
+
+<main id="view-done" class="view done" hidden>
+  <div class="done-center">
+    <div class="done-badge">${icon('check', 60, 2.4)}</div>
+    <div class="col center gap-8"><h2 class="done-title">알람 해제</h2><p class="sub">좋은 아침이에요</p></div>
+    <div class="stats">
+      <div class="stat"><span class="muted sm">울린 시각</span><b id="done-rang" class="num"></b></div>
+      <div class="stat"><span class="muted sm">끄기까지</span><b id="done-took" class="num"></b></div>
+    </div>
+    <button type="button" id="reset" class="btn-accent btn-xl">확인</button>
+    <p class="muted sm center">로봇을 크래들에 올리거나 설정에서 전원을 끄세요</p>
+  </div>
+</main>
+
+<main id="view-settings" class="view settings" hidden>
+  <section class="group">
+    <h2 class="group-title">로봇</h2>
+    <div class="list">${robotRow('a')}${divider}${robotRow('b')}${divider}${robotRow('c')}</div>
+    <button type="button" id="power-all" class="btn-ghost start">${icon('power', 18)}모든 로봇 전원 끄기</button>
+    <p class="muted sm pad-x">BOLT를 흔들어 깨운 뒤 연결을 누르고, 목록에서 SB-로 시작하는 로봇을 고르세요. 로봇 C는 침대에서 잘 보이는 곳에 고정해 두세요.</p>
+  </section>
+
+  <section class="group">
+    <h2 class="group-title">미션 난이도</h2>
+    <div class="list">
+      ${sliderRow('shake-th', '흔들기 세기', 0.2, 4, 0.1)}${divider}
+      ${sliderRow('shake-ms', '흔들기 시간 (누적)', 1, 15, 0.5)}${divider}
+      ${sliderRow('light-hold', '밝기 유지 시간', 1, 30, 0.5)}${divider}
+      ${sliderRow('color-count', '색 개수', 3, 4, 1)}${divider}
+      ${sliderRow('color-int', '색 표시 간격', 2, 3, 0.5)}${divider}
+      <div class="row-item">
+        <div class="grow col gap-3"><span>밝기 기준</span><span id="baseline" class="muted sm"></span></div>
+        <button type="button" id="capture" class="btn-sm">지금 어둡게 측정</button>
+      </div>
+      ${divider}
+      <div class="row-item">
+        <label for="light-th" class="grow">조도 임계값 직접 입력</label>
+        <input type="number" id="light-th" class="num-input" min="0" step="5" />
+      </div>
+    </div>
+  </section>
+
+  <section class="group">
+    <h2 class="group-title">고급</h2>
+    <div class="list">
+      <label class="row-item tall"><span class="grow">이름 필터 없이 전체 BLE 검색</span><input type="checkbox" id="accept-all" class="check" /></label>
+      ${divider}
+      <button type="button" id="log-toggle" class="list-link" aria-expanded="false" aria-controls="log">
+        <span class="grow">이벤트 로그</span><span class="faint chev">${icon('chevronRight', 18, 2)}</span>
+      </button>
+      <ul id="log" class="log" hidden></ul>
+    </div>
+  </section>
+</main>
 </div>
 
-<section class="card">
-  <h2>이벤트 로그</h2>
-  <ul id="log"></ul>
-</section>`;
+<div id="sound-dialog" class="overlay" hidden>
+  <section class="dialog" role="dialog" aria-modal="true" aria-labelledby="sound-title">
+    <div class="dialog-head">
+      <h2 id="sound-title" class="panel-title">알람음</h2>
+      <button type="button" id="sound-close" class="icon-btn" aria-label="닫기">${icon('close', 18, 2)}</button>
+    </div>
+    <div class="now-playing">
+      <div class="tile tile-lg tile-sound">${icon('music')}</div>
+      <div class="grow col gap-3 min0"><span id="sound-current" class="strong ellipsis"></span><span id="sound-kind" class="muted sm"></span></div>
+      <button type="button" id="alarm-preview" class="play-btn" aria-label="미리 듣기"></button>
+    </div>
+    <button type="button" id="alarm-drop" class="dropzone">
+      ${icon('upload', 24)}
+      <span><b>내 파일 선택</b> 또는 여기로 끌어다 놓기</span>
+      <span class="muted sm">mp3, wav 등 · 재생할 수 없으면 기본 비프음으로 울려요</span>
+    </button>
+    <input type="file" id="alarm-file" accept="audio/*" class="vh" tabindex="-1" aria-hidden="true" />
+    <p id="sound-msg" class="warn-text" role="status"></p>
+    <div class="dialog-foot">
+      <button type="button" id="alarm-clear" class="btn-link" hidden>기본 비프음으로 되돌리기</button>
+      <span class="grow"></span>
+      <button type="button" id="sound-done" class="btn-accent">완료</button>
+    </div>
+  </section>
+</div>`;
 }
