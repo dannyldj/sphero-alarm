@@ -3,7 +3,15 @@ import {
   isWebBluetoothAvailable,
   type SpheroRobot,
 } from '../sphero';
-import { AlarmEngine, realClock, type EngineSnapshot, type RobotKey, type RobotPair } from '../alarm/engine';
+import {
+  AlarmEngine,
+  ROBOT_KEYS,
+  realClock,
+  type EngineSnapshot,
+  type RobotKey,
+  type RobotSet,
+} from '../alarm/engine';
+import { COLOR_PALETTE } from '../alarm/colors';
 import { WebAudioAlarm } from './audio';
 import {
   loadSettings,
@@ -16,8 +24,7 @@ import {
 const STATE_LABEL: Record<string, string> = {
   IDLE: '대기 중',
   ARMED: '알람 대기(설정됨)',
-  RINGING_SHAKE: '알람 울림 — 로봇 A를 잡아서 흔드세요!',
-  RINGING_LIGHT: '로봇 B에 밝은 빛을 비추세요!',
+  RINGING: '알람 울림 — 미션 3개를 모두 완료하세요!',
   DISMISSED: '알람 해제 완료 🎉',
 };
 
@@ -38,7 +45,7 @@ interface Slot {
 export function mountApp(root: HTMLElement): void {
   const settings: Settings = loadSettings();
   const audio = new WebAudioAlarm();
-  const robots = {} as RobotPair;
+  const robots = {} as RobotSet;
   const slots = {} as Record<RobotKey, Slot>;
   const accelHistory: number[] = [];
   let snap: EngineSnapshot | null = null;
@@ -63,7 +70,7 @@ export function mountApp(root: HTMLElement): void {
   }
 
   // ---------- robots ----------
-  const NAMES: Record<RobotKey, string> = { a: '로봇 A', b: '로봇 B' };
+  const NAMES: Record<RobotKey, string> = { a: '로봇 A', b: '로봇 B', c: '로봇 C' };
   const acceptAllEl = $<HTMLInputElement>('accept-all');
 
   function setError(key: RobotKey, msg: string) {
@@ -114,10 +121,9 @@ export function mountApp(root: HTMLElement): void {
   function connect(key: RobotKey) {
     const slot = slots[key];
     if (slot.connecting) return;
-    const otherKey: RobotKey = key === 'a' ? 'b' : 'a';
-    const otherSlot = slots[otherKey];
-    // Pause the other slot's idle BLE stream/polling to prevent Windows BLE contention.
-    stopMonitor(otherSlot);
+    const otherSlots = ROBOT_KEYS.filter((k) => k !== key).map((k) => slots[k]);
+    // Pause the other slots' idle BLE stream/polling to prevent Windows BLE contention.
+    otherSlots.forEach(stopMonitor);
     setError(key, '');
     slot.connecting = true;
     setStatus(key, '연결 중…', 'warn');
@@ -127,8 +133,8 @@ export function mountApp(root: HTMLElement): void {
     (async () => {
       try {
         await p;
-        const other = otherSlot.robot;
-        if (other.connected && slot.robot.id && other.id === slot.robot.id) {
+        const dup = otherSlots.some((o) => o.robot.connected && slot.robot.id && o.robot.id === slot.robot.id);
+        if (dup) {
           // Do NOT call disconnect() on the shared BluetoothDevice; just reset this slot's wrapper.
           const dupLabel = slot.robot.name || slot.robot.id;
           installRobot(key);
@@ -158,7 +164,9 @@ export function mountApp(root: HTMLElement): void {
         addLog(`${NAMES[key]} 연결 실패: ${msg}`);
       } finally {
         slot.connecting = false;
-        if (engine.getState() === 'IDLE' && otherSlot.robot.connected) startMonitor(otherSlot);
+        if (engine.getState() === 'IDLE') {
+          for (const o of otherSlots) if (o.robot.connected) startMonitor(o);
+        }
         refreshControls();
       }
     })();
@@ -189,7 +197,7 @@ export function mountApp(root: HTMLElement): void {
           else slot.stopMonitor = stop;
         })
         .catch(() => {});
-    } else {
+    } else if (slot.key === 'b') {
       let busy = false;
       slot.monitorTimer = setInterval(() => {
         if (busy || gen !== slot.monitorGen) return;
@@ -257,17 +265,16 @@ export function mountApp(root: HTMLElement): void {
     snap = s;
     render(s);
     if (prev !== s.state) onStateChange(s.state, prev);
-    if (s.state === 'RINGING_SHAKE') pushAccel(s.accelMag);
-    if (s.state === 'RINGING_LIGHT' && s.lightValue !== null) setLight(s.lightValue);
+    if (s.state === 'RINGING' && !s.done.a) pushAccel(s.accelMag);
+    if (s.state === 'RINGING' && s.lightValue !== null) setLight(s.lightValue);
   });
 
   function onStateChange(state: string, prev: string | undefined) {
     if (state === 'ARMED') {
-      stopMonitor(slots.a);
-      stopMonitor(slots.b);
+      for (const k of ROBOT_KEYS) stopMonitor(slots[k]);
     }
     if (state === 'IDLE' && prev !== undefined) {
-      for (const k of ['a', 'b'] as RobotKey[]) if (slots[k].robot.connected) startMonitor(slots[k]);
+      for (const k of ROBOT_KEYS) if (slots[k].robot.connected) startMonitor(slots[k]);
     }
     refreshControls();
   }
@@ -279,7 +286,9 @@ export function mountApp(root: HTMLElement): void {
     $('shake-text').textContent = `${(s.shakeMs / 1000).toFixed(1)} / ${(settings.config.shakeTimeMs / 1000).toFixed(1)} 초`;
     $('light-bar').style.width = `${(s.lightProgress * 100).toFixed(1)}%`;
     $('light-text').textContent = `${(s.lightHeldMs / 1000).toFixed(1)} / ${(settings.config.lightHoldMs / 1000).toFixed(1)} 초`;
-    const dc = (['a', 'b'] as RobotKey[]).filter((k) => s.disconnected[k]);
+    for (const k of ROBOT_KEYS) $(`done-${k}`).hidden = !s.done[k];
+    renderColor(s);
+    const dc = ROBOT_KEYS.filter((k) => s.disconnected[k]);
     const banner = $('reconnect');
     banner.hidden = dc.length === 0;
     banner.textContent = dc.length
@@ -287,6 +296,53 @@ export function mountApp(root: HTMLElement): void {
       : '';
     refreshCountdown();
     refreshControls();
+  }
+
+  // ---------- color mission panel ----------
+  const colorBtns = $('color-buttons');
+  COLOR_PALETTE.forEach((c, i) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'color-btn';
+    btn.style.background = c.css;
+    btn.textContent = c.label;
+    btn.addEventListener('click', () => engine.colorInput(i));
+    colorBtns.append(btn);
+  });
+  $('color-retry').addEventListener('click', () => engine.colorRetry());
+
+  function renderColor(s: EngineSnapshot) {
+    const c = s.color;
+    const ringing = s.state === 'RINGING';
+    $('color-panel').hidden = !ringing;
+    let text = '';
+    if (c.phase === 'showing') {
+      text = c.step < 0
+        ? '곧 시작합니다 — 로봇 C를 보세요 👀'
+        : `로봇 C를 보세요… (${c.step + 1} / ${c.length})`;
+      if (s.disconnected.c) text = '로봇 C 연결이 끊겼습니다. 다시 연결하면 처음부터 다시 보여줍니다.';
+    } else if (c.phase === 'input') text = `본 순서대로 누르세요 (${c.input.length} / ${c.length})`;
+    else if (c.phase === 'failed') text = "❌ 틀렸습니다. '다시 하기'를 누르면 새 순서를 보여줍니다.";
+    else if (c.phase === 'done') text = '✅ 색 맞추기 완료!';
+    $('color-status').textContent = text;
+    $('color-text').textContent = c.phase === 'done' ? '완료' : c.phase === 'idle' ? '–' : `${c.attempt}번째 시도`;
+
+    const slotsEl = $('color-slots');
+    slotsEl.replaceChildren(
+      ...Array.from({ length: c.length }, (_, i) => {
+        const d = document.createElement('span');
+        d.className = 'color-slot';
+        const v = c.input[i];
+        if (v !== undefined) d.style.background = COLOR_PALETTE[v].css;
+        if (c.phase === 'failed' && i === c.input.length - 1) d.classList.add('wrong');
+        return d;
+      }),
+    );
+    const canInput = ringing && c.phase === 'input';
+    colorBtns.querySelectorAll('button').forEach((b) => (b.disabled = !canInput));
+    const retry = $<HTMLButtonElement>('color-retry');
+    retry.hidden = !(ringing && (c.phase === 'input' || c.phase === 'failed'));
+    retry.classList.toggle('primary', c.phase === 'failed');
   }
 
   function refreshCountdown() {
@@ -304,7 +360,7 @@ export function mountApp(root: HTMLElement): void {
     const st = engine.getState();
     const locked = st !== 'IDLE';
     let anyConnecting = false;
-    for (const k of ['a', 'b'] as RobotKey[]) {
+    for (const k of ROBOT_KEYS) {
       const slot = slots[k];
       if (!slot) continue;
       if (slot.connecting || slot.powering) anyConnecting = true;
@@ -324,7 +380,7 @@ export function mountApp(root: HTMLElement): void {
   }
 
   // ---------- connection panel ----------
-  for (const k of ['a', 'b'] as RobotKey[]) {
+  for (const k of ROBOT_KEYS) {
     $(`connect-${k}`).addEventListener('click', () => {
       const r = slots[k].robot;
       if (r.connected) {
@@ -369,7 +425,7 @@ export function mountApp(root: HTMLElement): void {
     });
   }
   acceptAllEl.addEventListener('change', () => {
-    for (const k of ['a', 'b'] as RobotKey[]) {
+    for (const k of ROBOT_KEYS) {
       if (!slots[k].robot.connected && !slots[k].connecting && !slots[k].powering) installRobot(k);
     }
   });
@@ -402,6 +458,8 @@ export function mountApp(root: HTMLElement): void {
   bind('shake-ms', 'shake-ms-n', 'shakeTimeMs', 1000); // seconds in UI
   const setLightTh = bind('light-th', 'light-th-n', 'lightThreshold');
   bind('light-hold', 'light-hold-n', 'lightHoldMs', 1000);
+  bind('color-count', 'color-count-n', 'colorCount');
+  bind('color-int', 'color-int-n', 'colorIntervalMs', 1000);
 
   function showBaseline() {
     $('baseline').textContent = settings.baseline === null ? '아직 측정 안 됨' : `어두운 기준값: ${settings.baseline}`;
@@ -532,7 +590,7 @@ export function mountApp(root: HTMLElement): void {
       msg.textContent = '오디오를 활성화하지 못했습니다.';
     }
     syncAudioUi();
-    const missing = (['a', 'b'] as RobotKey[]).filter((k) => !robots[k].connected);
+    const missing = ROBOT_KEYS.filter((k) => !robots[k].connected);
     if (missing.length) {
       msg.textContent = `${missing.map((k) => NAMES[k]).join(', ')}를 먼저 연결하세요.`;
       return;
@@ -561,13 +619,14 @@ export function mountApp(root: HTMLElement): void {
   // ---------- init ----------
   installRobot('a');
   installRobot('b');
+  installRobot('c');
   drawGraph();
   snap = engine.snapshot();
   render(snap);
   refreshControls();
 }
 
-function slotHtml(key: 'a' | 'b', title: string, readout: string): string {
+function slotHtml(key: RobotKey, title: string, readout: string): string {
   return `
   <section class="card slot">
     <h3>${title}</h3>
@@ -595,6 +654,14 @@ function template(): string {
 <div class="statebox"><div id="state" data-state="IDLE"></div><div id="countdown"></div>
   <button id="reset" hidden>확인(대기 상태로)</button></div>
 
+<section id="color-panel" class="card color-panel" hidden>
+  <h2>🎨 색 맞추기 (로봇 C)</h2>
+  <div id="color-status" class="color-status"></div>
+  <div id="color-slots" class="color-slots"></div>
+  <div id="color-buttons" class="color-buttons"></div>
+  <div class="row"><button id="color-retry" type="button" hidden>🔄 다시 하기</button></div>
+</section>
+
 <div class="row">
   <label class="inline"><input type="checkbox" id="accept-all" /> 장치 이름 필터 해제 (전체 BLE 검색)</label>
 </div>
@@ -604,14 +671,17 @@ ${slotHtml('a', '로봇 A (흔들기)', `
     <canvas id="accel-graph" width="300" height="80"></canvas>`)}
 ${slotHtml('b', '로봇 B (조도)', `
     <div class="kv"><span>조도 값</span><b id="light-num">–</b></div>`)}
+${slotHtml('c', '로봇 C (색 맞추기)', `
+    <small>움직이지 않는 로봇입니다. 침대에서 잘 보이는 곳에 고정해 두세요.</small>`)}
 </div>
 
 <section class="card">
-  <h2>진행 상황</h2>
-  <div class="kv"><span>흔들기</span><span id="shake-text"></span></div>
+  <h2>진행 상황 <small>(세 미션 모두 완료해야 해제)</small></h2>
+  <div class="kv"><span>흔들기 (A) <b id="done-a" class="done-mark" hidden>✅</b></span><span id="shake-text"></span></div>
   <div class="bar"><div id="shake-bar"></div></div>
-  <div class="kv"><span>밝기 유지</span><span id="light-text"></span></div>
+  <div class="kv"><span>밝기 유지 (B) <b id="done-b" class="done-mark" hidden>✅</b></span><span id="light-text"></span></div>
   <div class="bar"><div id="light-bar" class="light"></div></div>
+  <div class="kv"><span>색 맞추기 (C) <b id="done-c" class="done-mark" hidden>✅</b></span><span id="color-text">–</span></div>
 </section>
 
 <div class="grid">
@@ -627,6 +697,10 @@ ${slotHtml('b', '로봇 B (조도)', `
   <small>임계값 = max(기준값×3, 기준값+50). 값은 직접 수정할 수 있습니다.</small>
   <label class="field">밝기 유지 시간 (초)
     <span><input type="range" id="light-hold" min="1" max="30" step="0.5" /><input type="number" id="light-hold-n" min="1" max="120" step="0.5" /></span></label>
+  <label class="field">색 개수 (로봇 C)
+    <span><input type="range" id="color-count" min="3" max="4" step="1" /><input type="number" id="color-count-n" min="3" max="4" step="1" /></span></label>
+  <label class="field">색 표시 간격 (초)
+    <span><input type="range" id="color-int" min="2" max="3" step="0.5" /><input type="number" id="color-int-n" min="1" max="5" step="0.5" /></span></label>
 </section>
 
 <section class="card">
