@@ -16,10 +16,6 @@
 - BOLT가 **Sphero Edu 앱 등 다른 앱과 동시에 연결되어 있지 않을 것** (연결되어 있으면 검색/연결이 실패합니다)
 - Node.js 18 이상
 
-## 배포 주소 (GitHub Pages)
-
-- **라이브 웹 앱**: <https://dannyldj.github.io/sphero-alarm/> (HTTPS 환경이므로 Web Bluetooth를 바로 사용할 수 있습니다.)
-
 ## 설치 및 실행
 
 ```bash
