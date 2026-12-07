@@ -92,6 +92,8 @@ const ACCEL_INTERVAL_MS = 50;
 // clearMatrix + readAmbientLight + setMatrixImage = ~350ms BLE queue time; >=600ms avoids backlog
 const LIGHT_POLL_MS = 600;
 const FLASH_MS = 500;
+const INITIAL_FORWARD_MS = 3000;
+const INITIAL_FORWARD_SPEED = 60;
 const MAX_SAMPLE_DT = 250;
 const COLOR_TICK_MS = 250;
 /** blank before the first color so the user can look at robot C */
@@ -131,9 +133,9 @@ export class AlarmEngine {
   private epoch = 0; // bumps on every state change; invalidates async work
   private lightBusy = false;
   private flashOn = false;
-  private rollState: Record<'a' | 'b', { moving: boolean; phaseEnd: number }> = {
-    a: { moving: false, phaseEnd: 0 },
-    b: { moving: false, phaseEnd: 0 },
+  private rollState: Record<'a' | 'b', { ready: boolean; moving: boolean; phaseEnd: number }> = {
+    a: { ready: false, moving: false, phaseEnd: 0 },
+    b: { ready: false, moving: false, phaseEnd: 0 },
   };
   private lastKeepalive = 0;
 
@@ -381,6 +383,7 @@ export class AlarmEngine {
 
   private stepRandomRoll(k: 'a' | 'b', now: number): void {
     const st = this.rollState[k];
+    if (!st.ready) return;
     if (now < st.phaseEnd) return;
     const r = this.robot(k);
     if (st.moving) {
@@ -404,8 +407,8 @@ export class AlarmEngine {
     this.d.audio.start('loud');
     const now = this.d.clock.now();
     this.rollState = {
-      a: { moving: false, phaseEnd: now },
-      b: { moving: false, phaseEnd: now },
+      a: { ready: false, moving: false, phaseEnd: now },
+      b: { ready: false, moving: false, phaseEnd: now },
     };
     this.flashOn = false;
     this.timers.push(this.d.clock.setInterval(() => this.ringTick(), FLASH_MS));
@@ -419,7 +422,7 @@ export class AlarmEngine {
   private async setupRingRobot(k: 'a' | 'b'): Promise<void> {
     const ep = this.epoch;
     const r = this.robot(k);
-    this.rollState[k] = { moving: false, phaseEnd: this.d.clock.now() };
+    this.rollState[k] = { ready: false, moving: false, phaseEnd: this.d.clock.now() };
     await this.safe(k, async () => {
       await r.wake();
       await r.resetYaw();
@@ -433,6 +436,14 @@ export class AlarmEngine {
           this.stopStream = stop;
         }
       }
+      if (ep !== this.epoch || this.state !== 'RINGING' || this.done[k] || !r.connected) return;
+      await r.roll(INITIAL_FORWARD_SPEED, 0);
+      if (ep !== this.epoch || this.state !== 'RINGING' || this.done[k] || !r.connected) return;
+      this.rollState[k] = {
+        ready: true,
+        moving: true,
+        phaseEnd: this.d.clock.now() + INITIAL_FORWARD_MS,
+      };
     });
   }
 

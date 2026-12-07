@@ -145,6 +145,21 @@ describe('AlarmEngine', () => {
     expect(snap.color.step).toBe(0);
   });
 
+  it('moves robots A and B forward for about three seconds before random rolling', async () => {
+    const h = setup();
+    await ring(h);
+
+    expect(h.a.calls).toContain('roll:60,0');
+    expect(h.b.calls).toContain('roll:60,0');
+    await h.clock.advance(2500);
+    expect(h.a.calls.filter((c) => c.startsWith('roll:'))).toEqual(['roll:60,0']);
+    expect(h.b.calls.filter((c) => c.startsWith('roll:'))).toEqual(['roll:60,0']);
+
+    await h.clock.advance(2000);
+    expect(h.a.calls.filter((c) => c.startsWith('roll:')).length).toBeGreaterThan(1);
+    expect(h.b.calls.filter((c) => c.startsWith('roll:')).length).toBeGreaterThan(1);
+  });
+
   it('dismisses only after shake, light and color missions are all done', async () => {
     const h = setup();
     await ring(h);
